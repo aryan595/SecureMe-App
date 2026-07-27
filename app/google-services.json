@@ -1,0 +1,30 @@
+{
+  "project_info": {
+    "project_number": "614509478862",
+    "firebase_url": "https://me-9ec2b-default-rtdb.asia-southeast1.firebasedatabase.app",
+    "project_id": "me-9ec2b",
+    "storage_bucket": "me-9ec2b.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:614509478862:android:13e5efa17eab0dfadea19f",
+        "android_client_info": {
+          "package_name": "com.pbl.secureme"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyD8aKPXnfHgfFBfhIBt3XXy1bknT_fsbSI"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

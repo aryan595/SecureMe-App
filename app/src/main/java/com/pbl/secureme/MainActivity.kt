@@ -1,0 +1,496 @@
+package com.pbl.secureme
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import androidx.biometric.BiometricPrompt
+import java.util.concurrent.Executor
+import android.content.pm.PackageManager
+import android.hardware.Sensor
+import androidx.fragment.app.FragmentActivity
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.location.Location
+import android.media.MediaPlayer
+import android.net.Uri
+import android.os.Bundle
+import android.os.Looper
+import android.provider.Settings
+import android.telephony.SmsManager
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.google.android.gms.location.*
+import com.google.firebase.database.FirebaseDatabase
+import kotlin.collections.joinToString
+import kotlin.math.sqrt
+
+// --- DATA & STORAGE ---
+data class Contact(val name: String, val number: String)
+
+fun saveContacts(context: Context, contacts: List<Contact>) {
+    val prefs = context.getSharedPreferences("SecureMePrefs", Context.MODE_PRIVATE)
+    val contactString = contacts.joinToString(";") { "${it.name},${it.number}" }
+    prefs.edit().putString("contact_list", contactString).apply()
+}
+
+fun loadContacts(context: Context): List<Contact> {
+    val prefs = context.getSharedPreferences("SecureMePrefs", Context.MODE_PRIVATE)
+    val contactString = prefs.getString("contact_list", "") ?: ""
+    if (contactString.isEmpty()) return emptyList()
+
+    return contactString.split(";").mapNotNull {
+        val parts = it.split(",")
+        if (parts.size == 2) Contact(parts[0], parts[1]) else null
+    }
+}
+
+// --- MAIN ACTIVITY & HARDWARE LOGIC ---
+class MainActivity : FragmentActivity(), SensorEventListener {
+
+    private var mediaPlayer: MediaPlayer? = null
+    private lateinit var sensorManager: SensorManager
+    private var accelerometer: Sensor? = null
+    private var lastShakeTime: Long = 0
+    private lateinit var fusedLocationClient: FusedLocationProviderClient
+    private val currentLocationState = mutableStateOf<Location?>(null)
+    private var audioHelper: AudioClassificationHelper? = null
+
+    private val requestPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permissions ->
+        val allGranted = permissions.entries.all { it.value }
+        if (allGranted) {
+            val contacts = loadContacts(this).map { it.number }
+            if (contacts.isNotEmpty()) sendSOS(contacts)
+        } else {
+            Toast.makeText(this, "Permissions are required for SOS.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
+        sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
+        accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+
+        requestPermissionLauncher.launch(arrayOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.SEND_SMS,
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.RECORD_AUDIO,
+            android.Manifest.permission.POST_NOTIFICATIONS
+        ))
+
+        startLocationUpdates()
+
+        setContent {
+            MaterialTheme {
+                var showFakeCall by remember { mutableStateOf(false) }
+
+                // The Biometric Authentication Logic
+                val executor = ContextCompat.getMainExecutor(this)
+                val authenticateUser = { onSuccess: () -> Unit ->
+                    val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                        .setTitle("Deactivate Security Protocol")
+                        .setSubtitle("Verify your identity to disable alarms")
+                        .setAllowedAuthenticators(androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG or androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                        .build()
+
+                    val biometricPrompt = BiometricPrompt(this, executor,
+                        object : BiometricPrompt.AuthenticationCallback() {
+                            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                                super.onAuthenticationSucceeded(result)
+                                onSuccess() // Only runs the shutdown code if fingerprint matches!
+                            }
+                            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                                Toast.makeText(applicationContext, "Authentication required to disable.", Toast.LENGTH_SHORT).show()
+                            }
+                        })
+                    biometricPrompt.authenticate(promptInfo)
+                }
+
+                if (showFakeCall) {
+                    FakeCallScreen(onDismiss = { stopMedia(); showFakeCall = false })
+                } else {
+                    MainContent(
+                        location = currentLocationState.value,
+                        onSendSOS = {
+                            val contacts = loadContacts(this).map { it.number }
+                            if (contacts.isNotEmpty()) checkAndSendSOS(contacts)
+                        },
+                        onTriggerFakeCall = { triggerFakeCall(); showFakeCall = true },
+                        onToggleSiren = { isPlaying -> toggleSiren(isPlaying) },
+                        onIndividualSMS = { number -> checkAndSendSOS(listOf(number)) },
+                        onRequireAuthentication = authenticateUser // Passing the scanner to the app
+                    )
+                }
+            }
+        }
+    }
+
+    private fun startLocationUpdates() {
+        if (androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+
+        // 1. Ignite the indestructible background service!
+        val serviceIntent = Intent(this, LocationService::class.java)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            startForegroundService(serviceIntent)
+        } else {
+            startService(serviceIntent)
+        }
+
+        // 2. Keep this local listener alive just to update your UI's Green Badge
+        val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 3000).build()
+        fusedLocationClient.requestLocationUpdates(locationRequest, object : LocationCallback() {
+            override fun onLocationResult(locationResult: LocationResult) {
+                val location = locationResult.lastLocation
+                if (location != null) {
+                    currentLocationState.value = location
+                }
+            }
+        }, android.os.Looper.getMainLooper())
+    }
+
+    fun startAiAudioDetection(viewModel: SecureMeViewModel) {
+        // Prevent race condition: Only start if the user has already granted microphone access
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+
+        audioHelper = AudioClassificationHelper(this, object : AudioClassificationHelper.AudioClassificationListener {
+            override fun onResult(label: String, score: Float) {
+                val emergencySounds = listOf("Scream", "Glass", "Siren", "Emergency vehicle", "Gunshot")
+
+                if (emergencySounds.any { label.contains(it, ignoreCase = true) }) {
+                    runOnUiThread {
+                        viewModel.triggerSos()
+                        val contacts = loadContacts(this@MainActivity).map { it.number }
+                        if (contacts.isNotEmpty()) checkAndSendSOS(contacts)
+                    }
+                }
+            }
+        })
+        audioHelper?.startListening()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        accelerometer?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL) }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        sensorManager.unregisterListener(this)
+    }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        if (event?.sensor?.type == Sensor.TYPE_ACCELEROMETER) {
+            val x = event.values[0]
+            val y = event.values[1]
+            val z = event.values[2]
+            val acceleration = sqrt((x * x + y * y + z * z).toDouble()) - SensorManager.GRAVITY_EARTH
+
+            if (acceleration > 15.0) {
+                val currentTime = System.currentTimeMillis()
+                if (currentTime - lastShakeTime > 5000) {
+                    lastShakeTime = currentTime
+                    val contacts = loadContacts(this).map { it.number }
+                    if (contacts.isNotEmpty()) {
+                        checkAndSendSOS(contacts)
+                        Toast.makeText(this, "Emergency Shake Detected! SOS Sent.", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    private fun toggleSiren(start: Boolean) {
+        if (start) {
+            stopMedia()
+            mediaPlayer = MediaPlayer.create(this, R.raw.panic_siren)
+            mediaPlayer?.isLooping = true
+            mediaPlayer?.start()
+        } else {
+            stopMedia()
+        }
+    }
+
+    private fun triggerFakeCall() {
+        stopMedia()
+        mediaPlayer = MediaPlayer.create(this, Settings.System.DEFAULT_RINGTONE_URI)
+        mediaPlayer?.isLooping = true
+        mediaPlayer?.start()
+    }
+
+    private fun stopMedia() {
+        mediaPlayer?.stop()
+        mediaPlayer?.release()
+        mediaPlayer = null
+    }
+
+    private fun checkAndSendSOS(phoneNumbers: List<String>) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+            sendSOS(phoneNumbers)
+        } else {
+            requestPermissionLauncher.launch(arrayOf(Manifest.permission.SEND_SMS, Manifest.permission.ACCESS_FINE_LOCATION))
+        }
+    }
+
+    private fun sendSOS(phoneNumbers: List<String>) {
+        // The one-time distress beacon payload!
+        // (We will update this link once you deploy your React app)
+        val message = "EMERGENCY! I need help. Track my live location here: https://secureme-dashboard.vercel.app/"
+
+        val smsManager = getSystemService(SmsManager::class.java)
+
+        phoneNumbers.forEach { number ->
+            try {
+                // Instantly blast the message without waiting for GPS!
+                smsManager.sendTextMessage(number, null, message, null, null)
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+
+        Toast.makeText(this, "SOS Dispatched with Live Tracking Link!", Toast.LENGTH_SHORT).show()
+    }
+}
+
+// --- APP NAVIGATION ---
+@Composable
+fun MainContent(
+    location: Location?,
+    onSendSOS: () -> Unit,
+    onTriggerFakeCall: () -> Unit,
+    onToggleSiren: (Boolean) -> Unit,
+    onIndividualSMS: (String) -> Unit,
+    onRequireAuthentication: (onSuccess: () -> Unit) -> Unit // NEW: Biometric trigger
+) {
+    var currentTab by remember { mutableIntStateOf(0) }
+    val viewModel = remember { SecureMeViewModel() }
+    val context = LocalContext.current
+
+    // Start the AI in the background
+    LaunchedEffect(Unit) {
+        (context as? MainActivity)?.startAiAudioDetection(viewModel)
+    }
+
+    LaunchedEffect(location) {
+        if (location != null) {
+            viewModel.updateLocation(true, location.latitude, location.longitude)
+        }
+    }
+
+    Scaffold(
+        bottomBar = {
+            NavigationBar(containerColor = Color.White) {
+                NavigationBarItem(selected = currentTab == 0, onClick = { currentTab = 0 }, icon = { Icon(Icons.Default.Security, contentDescription = "Dashboard") }, label = { Text("Dashboard") }, colors = NavigationBarItemDefaults.colors(indicatorColor = Color(0xFFFFEBEE)))
+                NavigationBarItem(selected = currentTab == 1, onClick = { currentTab = 1 }, icon = { Icon(Icons.Default.PeopleOutline, contentDescription = "Contacts") }, label = { Text("Contacts") }, colors = NavigationBarItemDefaults.colors(indicatorColor = Color(0xFFFFEBEE)))
+                NavigationBarItem(selected = currentTab == 2, onClick = { currentTab = 2 }, icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") }, label = { Text("Settings") }, colors = NavigationBarItemDefaults.colors(indicatorColor = Color(0xFFFFEBEE)))
+            }
+        }
+    ) { padding ->
+        Box(modifier = Modifier.padding(padding)) {
+            when (currentTab) {
+                0 -> DashboardScreen(
+                    viewModel = viewModel,
+                    onSendSOS = onSendSOS,
+                    onTriggerFakeCall = onTriggerFakeCall,
+                    onToggleSiren = onToggleSiren,
+                    onRequireAuthentication = onRequireAuthentication // Passing it to the UI
+                )
+                1 -> ContactsScreen(onIndividualSMS)
+                2 -> SettingsScreen()
+            }
+        }
+    }
+}
+
+// --- REMAINING SCREENS & COMPONENTS ---
+@Composable
+fun ContactsScreen(onIndividualSMS: (String) -> Unit) {
+    val context = LocalContext.current
+    var contactList by remember { mutableStateOf(loadContacts(context)) }
+    var showAddDialog by remember { mutableStateOf(false) }
+    val callPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
+        if (!isGranted) Toast.makeText(context, "Permission denied", Toast.LENGTH_SHORT).show()
+    }
+
+    Column(modifier = Modifier.fillMaxSize().padding(24.dp)) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Column {
+                Text("Trusted Circle", fontSize = 28.sp, fontWeight = FontWeight.Black, color = Color.DarkGray)
+                Text("${contactList.size} Active members", fontSize = 14.sp, color = Color.Gray)
+            }
+            IconButton(onClick = { showAddDialog = true }, modifier = Modifier.background(Color(0xFFFFEBEE), CircleShape)) {
+                Icon(Icons.Default.Add, contentDescription = "Add Contact", tint = Color(0xFFD32F2F))
+            }
+        }
+        Spacer(modifier = Modifier.height(24.dp))
+        if (contactList.isEmpty()) {
+            EmptyState(Icons.Default.PeopleOutline, "No trusted members in your circle")
+        } else {
+            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                items(contactList.size) { index ->
+                    val contact = contactList[index]
+                    ContactListItem(contact = contact,
+                        onCall = {
+                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED) {
+                                context.startActivity(Intent(Intent.ACTION_CALL, Uri.parse("tel:${contact.number}")))
+                            } else callPermissionLauncher.launch(Manifest.permission.CALL_PHONE)
+                        },
+                        onSms = { onIndividualSMS(contact.number) },
+                        onDelete = {
+                            contactList = contactList.filter { it.number != contact.number }
+                            saveContacts(context, contactList)
+                        }
+                    )
+                    HorizontalDivider(color = Color(0xFFEEEEEE))
+                }
+            }
+        }
+    }
+    if (showAddDialog) {
+        AddContactDialog(onDismiss = { showAddDialog = false }, onSave = { name, number ->
+            contactList = contactList + Contact(name, number)
+            saveContacts(context, contactList)
+            showAddDialog = false
+        })
+    }
+}
+
+@Composable
+fun SettingsScreen() {
+    var shakeLevel by remember { mutableStateOf("High (Recommended)") }
+    var showShakeDialog by remember { mutableStateOf(false) }
+
+    Column(modifier = Modifier.fillMaxSize().padding(24.dp)) {
+        Text("Preferences", fontSize = 28.sp, fontWeight = FontWeight.Black, color = Color.DarkGray)
+        Spacer(modifier = Modifier.height(32.dp))
+        SettingsGroup("Emergency System") {
+            SettingsItem("Shake Sensitivity", shakeLevel, Icons.Default.Vibration) { showShakeDialog = true }
+        }
+        if (showShakeDialog) {
+            AlertDialog(onDismissRequest = { showShakeDialog = false }, title = { Text("Shake Sensitivity") }, text = {
+                Column {
+                    listOf("Low", "Medium", "High (Recommended)").forEach { level ->
+                        TextButton(onClick = { shakeLevel = level; showShakeDialog = false }) { Text(level) }
+                    }
+                }
+            }, confirmButton = { TextButton(onClick = { showShakeDialog = false }) { Text("Close") } })
+        }
+    }
+}
+
+@Composable
+fun FakeCallScreen(onDismiss: () -> Unit) {
+    Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF2C3E50), Color.Black))), contentAlignment = Alignment.TopCenter) {
+        Column(modifier = Modifier.padding(top = 100.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(100.dp), tint = Color.White)
+            Spacer(modifier = Modifier.height(48.dp))
+            Text("SECURE LINE INCOMING", color = Color.Gray, fontSize = 12.sp, letterSpacing = 4.sp)
+            Text("Dad", color = Color.White, fontSize = 38.sp, fontWeight = FontWeight.Light)
+            Spacer(modifier = Modifier.weight(1f))
+            Row(modifier = Modifier.fillMaxWidth().padding(bottom = 100.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(80.dp).background(Color(0xFFD32F2F), CircleShape)) { Icon(Icons.Default.CallEnd, contentDescription = "Decline", tint = Color.White) }
+                    Text("DECLINE", color = Color.White, modifier = Modifier.padding(top = 8.dp))
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(80.dp).background(Color(0xFF4CAF50), CircleShape)) { Icon(Icons.Default.Call, contentDescription = "Accept", tint = Color.White) }
+                    Text("ACCEPT", color = Color.White, modifier = Modifier.padding(top = 8.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ContactListItem(contact: Contact, onCall: () -> Unit, onSms: () -> Unit, onDelete: () -> Unit) {
+    Row(modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(modifier = Modifier.size(50.dp).background(Color(0xFFFFEBEE), CircleShape), contentAlignment = Alignment.Center) {
+            Text(contact.name.take(1).uppercase(), fontSize = 20.sp, fontWeight = FontWeight.Black, color = Color(0xFFD32F2F))
+        }
+        Spacer(modifier = Modifier.width(16.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(contact.name, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Text(contact.number, color = Color.Gray, fontSize = 13.sp)
+        }
+        Row {
+            IconButton(onClick = onCall) { Icon(Icons.Default.Call, contentDescription = "Call", tint = Color(0xFF4CAF50)) }
+            IconButton(onClick = onDelete) { Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFFD32F2F)) }
+        }
+    }
+}
+
+@Composable
+fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
+    Column {
+        Text(title.uppercase(), color = Color(0xFFD32F2F), fontSize = 11.sp, fontWeight = FontWeight.Black, letterSpacing = 1.5.sp)
+        Spacer(modifier = Modifier.height(12.dp))
+        content()
+    }
+}
+
+@Composable
+fun SettingsItem(title: String, value: String, icon: ImageVector, onClick: () -> Unit) {
+    Row(modifier = Modifier.fillMaxWidth().clickable { onClick() }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(modifier = Modifier.size(44.dp).background(Color(0xFFF5F5F5), CircleShape), contentAlignment = Alignment.Center) { Icon(icon, contentDescription = null, tint = Color.DarkGray) }
+        Spacer(modifier = Modifier.width(16.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, fontWeight = FontWeight.Bold, color = Color.DarkGray)
+            Text(value, fontSize = 13.sp, color = Color.Gray)
+        }
+        Icon(Icons.Default.ChevronRight, contentDescription = null, tint = Color.LightGray)
+    }
+}
+
+@Composable
+fun EmptyState(icon: ImageVector, message: String) {
+    Column(modifier = Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(80.dp), tint = Color.LightGray)
+        Spacer(modifier = Modifier.height(16.dp))
+        Text(message, color = Color.Gray, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+fun AddContactDialog(onDismiss: () -> Unit, onSave: (String, String) -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var number by remember { mutableStateOf("") }
+    AlertDialog(onDismissRequest = onDismiss, title = { Text("Add Emergency Contact") }, text = {
+        Column {
+            OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name") })
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(value = number, onValueChange = { number = it }, label = { Text("Phone Number") })
+        }
+    }, confirmButton = { Button(onClick = { if (name.isNotBlank() && number.isNotBlank()) onSave(name, number) }) { Text("Save") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
+}
