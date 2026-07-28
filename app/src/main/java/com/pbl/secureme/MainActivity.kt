@@ -3,11 +3,8 @@ package com.pbl.secureme
 import android.Manifest
 import android.content.Context
 import android.content.Intent
-import androidx.biometric.BiometricPrompt
-import java.util.concurrent.Executor
 import android.content.pm.PackageManager
 import android.hardware.Sensor
-import androidx.fragment.app.FragmentActivity
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
@@ -23,6 +20,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -43,8 +41,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
 import com.google.android.gms.location.*
-import com.google.firebase.database.FirebaseDatabase
+import kotlinx.coroutines.*
 import kotlin.collections.joinToString
 import kotlin.math.sqrt
 
@@ -82,7 +82,7 @@ class MainActivity : FragmentActivity(), SensorEventListener {
     private val requestPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permissions ->
         val allGranted = permissions.entries.all { it.value }
         if (allGranted) {
-            val contacts = loadContacts(this).map { it.number }
+            val contacts = loadContacts(this)
             if (contacts.isNotEmpty()) sendSOS(contacts)
         } else {
             Toast.makeText(this, "Permissions are required for SOS.", Toast.LENGTH_SHORT).show()
@@ -96,12 +96,13 @@ class MainActivity : FragmentActivity(), SensorEventListener {
         sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
         accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
+        // Added POST_NOTIFICATIONS for the background service
         requestPermissionLauncher.launch(arrayOf(
             Manifest.permission.ACCESS_FINE_LOCATION,
             Manifest.permission.SEND_SMS,
             Manifest.permission.CALL_PHONE,
             Manifest.permission.RECORD_AUDIO,
-            android.Manifest.permission.POST_NOTIFICATIONS
+            Manifest.permission.POST_NOTIFICATIONS
         ))
 
         startLocationUpdates()
@@ -138,13 +139,18 @@ class MainActivity : FragmentActivity(), SensorEventListener {
                     MainContent(
                         location = currentLocationState.value,
                         onSendSOS = {
-                            val contacts = loadContacts(this).map { it.number }
+                            val contacts = loadContacts(this@MainActivity)
                             if (contacts.isNotEmpty()) checkAndSendSOS(contacts)
                         },
                         onTriggerFakeCall = { triggerFakeCall(); showFakeCall = true },
                         onToggleSiren = { isPlaying -> toggleSiren(isPlaying) },
-                        onIndividualSMS = { number -> checkAndSendSOS(listOf(number)) },
-                        onRequireAuthentication = authenticateUser // Passing the scanner to the app
+                        onIndividualSMS = { number ->
+                            val specificContact = loadContacts(this@MainActivity).find { it.number == number }
+                            if (specificContact != null) {
+                                checkAndSendSOS(listOf(specificContact))
+                            }
+                        },
+                        onRequireAuthentication = authenticateUser
                     )
                 }
             }
@@ -152,7 +158,7 @@ class MainActivity : FragmentActivity(), SensorEventListener {
     }
 
     private fun startLocationUpdates() {
-        if (androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             return
         }
 
@@ -165,7 +171,7 @@ class MainActivity : FragmentActivity(), SensorEventListener {
         }
 
         // 2. Keep this local listener alive just to update your UI's Green Badge
-        val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 3000).build()
+        val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5000).build()
         fusedLocationClient.requestLocationUpdates(locationRequest, object : LocationCallback() {
             override fun onLocationResult(locationResult: LocationResult) {
                 val location = locationResult.lastLocation
@@ -173,11 +179,10 @@ class MainActivity : FragmentActivity(), SensorEventListener {
                     currentLocationState.value = location
                 }
             }
-        }, android.os.Looper.getMainLooper())
+        }, Looper.getMainLooper())
     }
 
     fun startAiAudioDetection(viewModel: SecureMeViewModel) {
-        // Prevent race condition: Only start if the user has already granted microphone access
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             return
         }
@@ -189,7 +194,7 @@ class MainActivity : FragmentActivity(), SensorEventListener {
                 if (emergencySounds.any { label.contains(it, ignoreCase = true) }) {
                     runOnUiThread {
                         viewModel.triggerSos()
-                        val contacts = loadContacts(this@MainActivity).map { it.number }
+                        val contacts = loadContacts(this@MainActivity)
                         if (contacts.isNotEmpty()) checkAndSendSOS(contacts)
                     }
                 }
@@ -219,7 +224,7 @@ class MainActivity : FragmentActivity(), SensorEventListener {
                 val currentTime = System.currentTimeMillis()
                 if (currentTime - lastShakeTime > 5000) {
                     lastShakeTime = currentTime
-                    val contacts = loadContacts(this).map { it.number }
+                    val contacts = loadContacts(this)
                     if (contacts.isNotEmpty()) {
                         checkAndSendSOS(contacts)
                         Toast.makeText(this, "Emergency Shake Detected! SOS Sent.", Toast.LENGTH_SHORT).show()
@@ -255,32 +260,41 @@ class MainActivity : FragmentActivity(), SensorEventListener {
         mediaPlayer = null
     }
 
-    private fun checkAndSendSOS(phoneNumbers: List<String>) {
+    private fun checkAndSendSOS(contacts: List<Contact>) {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
-            sendSOS(phoneNumbers)
+            sendSOS(contacts)
         } else {
             requestPermissionLauncher.launch(arrayOf(Manifest.permission.SEND_SMS, Manifest.permission.ACCESS_FINE_LOCATION))
         }
     }
 
-    private fun sendSOS(phoneNumbers: List<String>) {
-        // The one-time distress beacon payload!
-        // (We will update this link once you deploy your React app)
-        val message = "EMERGENCY! I need help. Track my live location here: https://secureme-dashboard.vercel.app/"
-
+    // The Core Dynamic Routing Engine
+    private fun sendSOS(contacts: List<Contact>) {
         val smsManager = getSystemService(SmsManager::class.java)
 
-        phoneNumbers.forEach { number ->
-            try {
-                // Instantly blast the message without waiting for GPS!
-                smsManager.sendTextMessage(number, null, message, null, null)
-            } catch (e: Exception) {
-                e.printStackTrace()
+        // Launch a background coroutine to handle the SMS dispatch queue
+        lifecycleScope.launch(Dispatchers.IO) {
+            contacts.forEach { contact ->
+                // 1. Dynamic Payload: Insert their specific name into the distress text!
+                // NOTE: Replace this link with your actual Vercel link!
+                val message = "EMERGENCY ${contact.name}! I need help. Track my live location here: https://secureme-dashboard.vercel.app/"
+
+                try {
+                    smsManager.sendTextMessage(contact.number, null, message, null, null)
+
+                    // 2. Anti-Spam Routing: Wait 1 second before sending the next text
+                    delay(1000)
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
+
+            // 3. Switch back to the main UI thread to confirm dispatch
+            withContext(Dispatchers.Main) {
+                Toast.makeText(this@MainActivity, "Dynamic SOS dispatched to ${contacts.size} contacts!", Toast.LENGTH_SHORT).show()
             }
         }
-
-        Toast.makeText(this, "SOS Dispatched with Live Tracking Link!", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -292,7 +306,7 @@ fun MainContent(
     onTriggerFakeCall: () -> Unit,
     onToggleSiren: (Boolean) -> Unit,
     onIndividualSMS: (String) -> Unit,
-    onRequireAuthentication: (onSuccess: () -> Unit) -> Unit // NEW: Biometric trigger
+    onRequireAuthentication: (onSuccess: () -> Unit) -> Unit
 ) {
     var currentTab by remember { mutableIntStateOf(0) }
     val viewModel = remember { SecureMeViewModel() }
@@ -325,7 +339,7 @@ fun MainContent(
                     onSendSOS = onSendSOS,
                     onTriggerFakeCall = onTriggerFakeCall,
                     onToggleSiren = onToggleSiren,
-                    onRequireAuthentication = onRequireAuthentication // Passing it to the UI
+                    onRequireAuthentication = onRequireAuthentication
                 )
                 1 -> ContactsScreen(onIndividualSMS)
                 2 -> SettingsScreen()
