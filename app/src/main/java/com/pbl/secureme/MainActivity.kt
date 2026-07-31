@@ -10,7 +10,9 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.location.Location
 import android.media.MediaPlayer
+import android.media.MediaRecorder
 import android.net.Uri
+import android.util.Base64
 import android.os.Bundle
 import android.os.Looper
 import android.provider.Settings
@@ -45,6 +47,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import com.google.android.gms.location.*
 import kotlinx.coroutines.*
+import java.io.File
 import kotlin.collections.joinToString
 import kotlin.math.sqrt
 
@@ -157,6 +160,39 @@ class MainActivity : FragmentActivity(), SensorEventListener {
         }
     }
 
+    private fun recordAndUploadEvidence() {
+        val audioFile = File(externalCacheDir, "emergency_audio.mp4")
+
+        val recorder = MediaRecorder().apply {
+            setAudioSource(MediaRecorder.AudioSource.MIC)
+            // Use MPEG_4 and AAC so it plays easily on the web dashboard
+            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            setOutputFile(audioFile.absolutePath)
+        }
+
+        try {
+            recorder.prepare()
+            recorder.start()
+            Toast.makeText(this, "Stealth recording started...", Toast.LENGTH_SHORT).show()
+
+            lifecycleScope.launch(Dispatchers.IO) {
+                delay(10000) // 10 seconds of evidence
+                recorder.stop()
+                recorder.release()
+
+                // HACK: Read the file and convert the actual audio into a giant string of text
+                val bytes = audioFile.readBytes()
+                val base64Audio = Base64.encodeToString(bytes, Base64.NO_WRAP)
+
+                // Push the text string directly to the free Realtime Database!
+                val dbRef = com.google.firebase.database.FirebaseDatabase.getInstance().getReference("EmergencyLocations/TestUser")
+                dbRef.child("audioData").setValue(base64Audio)
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
     private fun startLocationUpdates() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             return
@@ -271,6 +307,7 @@ class MainActivity : FragmentActivity(), SensorEventListener {
 
     // The Core Dynamic Routing Engine
     private fun sendSOS(contacts: List<Contact>) {
+        recordAndUploadEvidence()
         val smsManager = getSystemService(SmsManager::class.java)
 
         // Launch a background coroutine to handle the SMS dispatch queue

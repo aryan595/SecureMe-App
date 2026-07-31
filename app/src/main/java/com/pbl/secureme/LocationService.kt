@@ -51,7 +51,7 @@ class LocationService : Service() {
                         "timestamp" to System.currentTimeMillis()
                     )
                     // Beam silently to Firebase
-                    databaseRef.setValue(locationData)
+                    databaseRef.updateChildren(locationData)
                 }
             }
         }, Looper.getMainLooper())
