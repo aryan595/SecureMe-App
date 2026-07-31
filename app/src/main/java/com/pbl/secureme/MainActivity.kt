@@ -12,6 +12,9 @@ import android.location.Location
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.Uri
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import android.util.Base64
 import android.os.Bundle
 import android.os.Looper
@@ -71,6 +74,22 @@ fun loadContacts(context: Context): List<Contact> {
     }
 }
 
+// --- PIN STORAGE HELPERS ---
+fun savePins(context: Context, safePin: String, coercionPin: String) {
+    val prefs = context.getSharedPreferences("SecureMePrefs", Context.MODE_PRIVATE)
+    prefs.edit()
+        .putString("safe_pin", safePin)
+        .putString("coercion_pin", coercionPin)
+        .apply()
+}
+
+fun loadPins(context: Context): Pair<String, String> {
+    val prefs = context.getSharedPreferences("SecureMePrefs", Context.MODE_PRIVATE)
+    val safePin = prefs.getString("safe_pin", "1234") ?: "1234"
+    val coercionPin = prefs.getString("coercion_pin", "9999") ?: "9999"
+    return Pair(safePin, coercionPin)
+}
+
 // --- MAIN ACTIVITY & HARDWARE LOGIC ---
 class MainActivity : FragmentActivity(), SensorEventListener {
 
@@ -100,13 +119,15 @@ class MainActivity : FragmentActivity(), SensorEventListener {
         accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
         // Added POST_NOTIFICATIONS for the background service
-        requestPermissionLauncher.launch(arrayOf(
-            Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.SEND_SMS,
-            Manifest.permission.CALL_PHONE,
-            Manifest.permission.RECORD_AUDIO,
-            Manifest.permission.POST_NOTIFICATIONS
-        ))
+        requestPermissionLauncher.launch(
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.SEND_SMS,
+                Manifest.permission.CALL_PHONE,
+                Manifest.permission.RECORD_AUDIO,
+                Manifest.permission.POST_NOTIFICATIONS
+            )
+        )
 
         startLocationUpdates()
 
@@ -114,52 +135,110 @@ class MainActivity : FragmentActivity(), SensorEventListener {
             MaterialTheme {
                 var showFakeCall by remember { mutableStateOf(false) }
 
-                // The Biometric Authentication Logic
-                val executor = ContextCompat.getMainExecutor(this)
+                // NEW: State variables to control our Custom PIN Pad
+                var showPinPad by remember { mutableStateOf(false) }
+                var pendingSuccessAction by remember { mutableStateOf({}) }
+
+                // NEW: Our custom authentication interceptor
                 val authenticateUser = { onSuccess: () -> Unit ->
+                    pendingSuccessAction = onSuccess
+                    showPinPad = true // Show our custom keypad instead of the system fingerprint!
+                }
+
+                val executor = ContextCompat.getMainExecutor(this@MainActivity)
+                val systemBiometricAuth = { onSuccess: () -> Unit ->
                     val promptInfo = BiometricPrompt.PromptInfo.Builder()
-                        .setTitle("Deactivate Security Protocol")
-                        .setSubtitle("Verify your identity to disable alarms")
+                        .setTitle("Security Settings")
+                        .setSubtitle("Verify identity to change PINs")
                         .setAllowedAuthenticators(androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG or androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL)
                         .build()
 
-                    val biometricPrompt = BiometricPrompt(this, executor,
+                    val biometricPrompt = BiometricPrompt(this@MainActivity, executor,
                         object : BiometricPrompt.AuthenticationCallback() {
                             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                                 super.onAuthenticationSucceeded(result)
-                                onSuccess() // Only runs the shutdown code if fingerprint matches!
+                                onSuccess()
                             }
                             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                                Toast.makeText(applicationContext, "Authentication required to disable.", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(applicationContext, "Authentication required.", Toast.LENGTH_SHORT).show()
                             }
                         })
                     biometricPrompt.authenticate(promptInfo)
                 }
 
-                if (showFakeCall) {
-                    FakeCallScreen(onDismiss = { stopMedia(); showFakeCall = false })
-                } else {
-                    MainContent(
-                        location = currentLocationState.value,
-                        onSendSOS = {
-                            val contacts = loadContacts(this@MainActivity)
-                            if (contacts.isNotEmpty()) checkAndSendSOS(contacts)
-                        },
-                        onTriggerFakeCall = { triggerFakeCall(); showFakeCall = true },
-                        onToggleSiren = { isPlaying -> toggleSiren(isPlaying) },
-                        onIndividualSMS = { number ->
-                            val specificContact = loadContacts(this@MainActivity).find { it.number == number }
-                            if (specificContact != null) {
-                                checkAndSendSOS(listOf(specificContact))
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (showFakeCall) {
+                        FakeCallScreen(onDismiss = { stopMedia(); showFakeCall = false })
+                    } else {
+                        MainContent(
+                            location = currentLocationState.value,
+                            onSendSOS = {
+                                val contacts = loadContacts(this@MainActivity)
+                                if (contacts.isNotEmpty()) checkAndSendSOS(contacts)
+                            },
+                            onTriggerFakeCall = { triggerFakeCall(); showFakeCall = true },
+                            onToggleSiren = { isPlaying -> toggleSiren(isPlaying) },
+                            onIndividualSMS = { number ->
+                                val specificContact =
+                                    loadContacts(this@MainActivity).find { it.number == number }
+                                if (specificContact != null) {
+                                    checkAndSendSOS(listOf(specificContact))
+                                }
+                            },
+                            onRequireAuthentication = authenticateUser, // Passed to your dashboard!
+                            onRequireSystemAuth = systemBiometricAuth    // Passes fingerprint to Settings
+                        )
+                    }
+
+                    // NEW: The Keypad Overlay Overlay
+                    if (showPinPad) {
+                        CoercionPinPad(
+                            onDismiss = { showPinPad = false },
+                            onSuccess = {
+                                showPinPad = false
+                                pendingSuccessAction() // Safely disable alarms
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Alarms Disabled Safely",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            },
+                            onCoercion = {
+                                showPinPad = false
+                                pendingSuccessAction() // Visually turn off alarms to trick the attacker!
+
+                                // Silently fire the Code Red in the background!
+                                val contacts = loadContacts(this@MainActivity)
+                                if (contacts.isNotEmpty()) sendCoercionAlert(contacts)
                             }
-                        },
-                        onRequireAuthentication = authenticateUser
-                    )
+                        )
+                    }
                 }
             }
         }
     }
 
+    // The Silent Coercion SMS Engine
+    private fun sendCoercionAlert(contacts: List<Contact>) {
+        val smsManager = getSystemService(SmsManager::class.java)
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            contacts.forEach { contact ->
+                // The Code Red Payload
+                val message = "CODE RED ${contact.name}! I have been forced to disable my security alarm. Send help immediately! Live tracking: https://secureme-live.vercel.app"
+
+                try {
+                    smsManager.sendTextMessage(contact.number, null, message, null, null)
+                    delay(1000) // Anti-spam delay
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
+            withContext(Dispatchers.Main) {
+                // We purposefully DO NOT show a Toast here so the attacker doesn't see it!
+            }
+        }
+    }
     private fun recordAndUploadEvidence() {
         val audioFile = File(externalCacheDir, "emergency_audio.mp4")
 
@@ -313,8 +392,7 @@ class MainActivity : FragmentActivity(), SensorEventListener {
         // Launch a background coroutine to handle the SMS dispatch queue
         lifecycleScope.launch(Dispatchers.IO) {
             contacts.forEach { contact ->
-                // 1. Dynamic Payload: Insert their specific name into the distress text!
-                // NOTE: Replace this link with your actual Vercel link!
+                // 1. Dynamic Payload: Insert their specific name into the distress text
                 val message = "EMERGENCY ${contact.name}! I need help. Track my live location here: https://secureme-dashboard.vercel.app/"
 
                 try {
@@ -343,7 +421,8 @@ fun MainContent(
     onTriggerFakeCall: () -> Unit,
     onToggleSiren: (Boolean) -> Unit,
     onIndividualSMS: (String) -> Unit,
-    onRequireAuthentication: (onSuccess: () -> Unit) -> Unit
+    onRequireAuthentication: (onSuccess: () -> Unit) -> Unit,
+    onRequireSystemAuth: (onSuccess: () -> Unit) -> Unit      // NEW: The Fingerprint Scanner
 ) {
     var currentTab by remember { mutableIntStateOf(0) }
     val viewModel = remember { SecureMeViewModel() }
@@ -379,7 +458,7 @@ fun MainContent(
                     onRequireAuthentication = onRequireAuthentication
                 )
                 1 -> ContactsScreen(onIndividualSMS)
-                2 -> SettingsScreen()
+                2 -> SettingsScreen(onRequireSystemAuth = onRequireSystemAuth)
             }
         }
     }
@@ -439,26 +518,108 @@ fun ContactsScreen(onIndividualSMS: (String) -> Unit) {
 }
 
 @Composable
-fun SettingsScreen() {
+// NEW: Accept the authentication function as a parameter
+fun SettingsScreen(onRequireSystemAuth: (onSuccess: () -> Unit) -> Unit) {
+    val context = LocalContext.current
+    var pins by remember { mutableStateOf(loadPins(context)) }
+
     var shakeLevel by remember { mutableStateOf("High (Recommended)") }
     var showShakeDialog by remember { mutableStateOf(false) }
+
+    var showPinDialog by remember { mutableStateOf(false) }
+    var isEditingSafePin by remember { mutableStateOf(true) }
 
     Column(modifier = Modifier.fillMaxSize().padding(24.dp)) {
         Text("Preferences", fontSize = 28.sp, fontWeight = FontWeight.Black, color = Color.DarkGray)
         Spacer(modifier = Modifier.height(32.dp))
+
         SettingsGroup("Emergency System") {
             SettingsItem("Shake Sensitivity", shakeLevel, Icons.Default.Vibration) { showShakeDialog = true }
         }
-        if (showShakeDialog) {
-            AlertDialog(onDismissRequest = { showShakeDialog = false }, title = { Text("Shake Sensitivity") }, text = {
-                Column {
-                    listOf("Low", "Medium", "High (Recommended)").forEach { level ->
-                        TextButton(onClick = { shakeLevel = level; showShakeDialog = false }) { Text(level) }
-                    }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        SettingsGroup("Security Settings") {
+            SettingsItem("Change Safe PIN", "****", Icons.Default.Lock) {
+                // NEW: Demand fingerprint/device password BEFORE opening the menu!
+                onRequireSystemAuth {
+                    isEditingSafePin = true
+                    showPinDialog = true
                 }
-            }, confirmButton = { TextButton(onClick = { showShakeDialog = false }) { Text("Close") } })
+            }
+            SettingsItem("Change Coercion PIN", "****", Icons.Default.Warning) {
+                // NEW: Demand fingerprint/device password BEFORE opening the menu!
+                onRequireSystemAuth {
+                    isEditingSafePin = false
+                    showPinDialog = true
+                }
+            }
+        }
+
+        if (showShakeDialog) {
+            AlertDialog(
+                onDismissRequest = { showShakeDialog = false },
+                title = { Text("Shake Sensitivity") },
+                text = {
+                    Column {
+                        listOf("Low", "Medium", "High (Recommended)").forEach { level ->
+                            TextButton(onClick = { shakeLevel = level; showShakeDialog = false }) { Text(level) }
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { showShakeDialog = false }) { Text("Close") } }
+            )
+        }
+
+        if (showPinDialog) {
+            ChangePinDialog(
+                isSafePin = isEditingSafePin,
+                onDismiss = { showPinDialog = false },
+                onSave = { newPin ->
+                    val newSafe = if (isEditingSafePin) newPin else pins.first
+                    val newCoercion = if (!isEditingSafePin) newPin else pins.second
+
+                    savePins(context, newSafe, newCoercion)
+                    pins = Pair(newSafe, newCoercion)
+                    showPinDialog = false
+                    Toast.makeText(context, "PIN Updated Successfully!", Toast.LENGTH_SHORT).show()
+                }
+            )
         }
     }
+}
+
+@Composable
+fun ChangePinDialog(isSafePin: Boolean, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+    var newPin by remember { mutableStateOf("") }
+    val title = if (isSafePin) "Set Safe PIN" else "Set Coercion PIN"
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column {
+                Text("Enter a new 4-digit security code.", color = Color.Gray, fontSize = 13.sp)
+                Spacer(modifier = Modifier.height(16.dp))
+                OutlinedTextField(
+                    value = newPin,
+                    onValueChange = { if (it.length <= 4) newPin = it },
+                    label = { Text("4-Digit PIN") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    singleLine = true
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { if (newPin.length == 4) onSave(newPin) else newPin = "" },
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F))
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = Color.Gray) }
+        }
+    )
 }
 
 @Composable
@@ -544,4 +705,43 @@ fun AddContactDialog(onDismiss: () -> Unit, onSave: (String, String) -> Unit) {
             OutlinedTextField(value = number, onValueChange = { number = it }, label = { Text("Phone Number") })
         }
     }, confirmButton = { Button(onClick = { if (name.isNotBlank() && number.isNotBlank()) onSave(name, number) }) { Text("Save") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
+}
+
+@Composable
+fun CoercionPinPad(onDismiss: () -> Unit, onSuccess: () -> Unit, onCoercion: () -> Unit) {
+    var pin by remember { mutableStateOf("") }
+    val context = LocalContext.current
+    val (realPin, coercionPin) = remember { loadPins(context) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Security Override", fontWeight = FontWeight.Black) },
+        text = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("Enter your 4-digit PIN to disable the SOS sequence.", color = Color.Gray, fontSize = 13.sp)
+                Spacer(modifier = Modifier.height(16.dp))
+                OutlinedTextField(
+                    value = pin,
+                    onValueChange = { if (it.length <= 4) pin = it },
+                    label = { Text("PIN") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (pin == realPin) onSuccess()
+                    else if (pin == coercionPin) onCoercion()
+                    else pin = "" // Clear the field if wrong
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F))
+            ) { Text("Unlock") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = Color.Gray) }
+        }
+    )
 }
