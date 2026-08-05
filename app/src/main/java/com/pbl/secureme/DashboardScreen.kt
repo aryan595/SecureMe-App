@@ -37,7 +37,7 @@ fun DashboardScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFFFAFAFA))
+            .background(color = Color(0xFFF5F5F5))
             .padding(24.dp)
     ) {
         // Header
